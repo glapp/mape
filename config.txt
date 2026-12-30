@@ -1,2 +1,4 @@
 #!text
-prometheusServerIP=no_IP
+sailsServerIP=127.0.0.1
+suppressActionToSails=true
+prometheusServerIP=127.0.0.1
