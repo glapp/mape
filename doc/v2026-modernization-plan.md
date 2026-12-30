@@ -1,6 +1,6 @@
 # GLAPP MAPE Modernization Plan (v2026 branch)
 
-Status: Phase 1 + Phase 2 executed on branch `v2026`. Phase 3 deferred (to be executed separately).
+Status: Phases 1, 2 and 4 executed on branch `v2026` (Phase 4 results at the end). Phase 3 deferred (to be executed separately).
 
 Original branches (`master`, `dev`, `burlap3`, etc.) are kept intact; all changes live on `v2026`.
 
@@ -223,3 +223,211 @@ Patching either repo is allowed (gla-sails preferred; MAPE stays pristine apart 
   the Docker Desktop VM, connect via `localhost`/`gateway.docker.internal`).
 - `nodegit` 0.14 native build fails on modern toolchains if rebuilding from source ->
   stub `require("nodegit")` (only used by app-deploy-from-git flow, not by MAPE endpoints).
+
+---
+
+## Phase 4 - Dependency upgrades (docker-java 3.2.0, gson cleanup, Dockerfile, slf4j)
+
+Goal: move the two flagged dependencies to safe/modern versions and fix the stale build
+artifacts that surround them. docker-java is referenced only by `DockerRetriever` (dead code
+from the swarm era, not on the MainLoop path), so runtime risk to the MAPE loop is low; the
+main work is build hygiene.
+
+Scope:
+
+1. `com.github.docker-java:docker-java` 2.2.0 -> **3.2.0**
+2. Remove stale `lib/gson-2.5.jar` (pom already declares gson **2.8.9**; the jar is an
+   unreferenced leftover - verified: no build file, Dockerfile or script references `lib/`)
+3. Update `Dockerfile` from `java:7` to a Java 8+ base (docker-java 3.x requires Java 8;
+   pom already sets `<release>8</release>`, so the java:7 image is already inconsistent)
+4. Align slf4j with docker-java 3.2.0: `org.slf4j:slf4j-log4j12` 1.6.6 -> **1.7.36** plus an
+   explicit `org.slf4j:slf4j-api` **1.7.36** pin. docker-java 3.2.0 depends on slf4j-api
+   1.7.25 (verified in `docker-java-parent-3.2.0.pom`); any 1.7.x binding is API-compatible,
+   and 1.7.36 is the final/newest 1.7 release (`slf4j-log4j12` does not exist in slf4j 2.x).
+   Binding and API must be pinned to the same version to avoid the SLF4J version-mismatch
+   warning. log4j 1.2.17 stays as the backend.
+
+### 4.1 Implementation actions
+
+1. `pom.xml`:
+   - bump `com.github.docker-java:docker-java` to `3.2.0`.
+   - bump `org.slf4j:slf4j-log4j12` from `1.6.6` to `1.7.36` and add an explicit
+     `org.slf4j:slf4j-api` `1.7.36` dependency (binding and API must match exactly;
+     docker-java 3.2.0 pulls slf4j-api 1.7.25 transitively).
+   - leave `log4j:log4j:1.2.17` and `gson:2.8.9` unchanged.
+2. Delete `lib/gson-2.5.jar` (and the `lib/` directory if it becomes empty):
+   `git rm lib/gson-2.5.jar`.
+3. `Dockerfile`:
+   - `FROM java:7` -> `FROM maven:3.8-eclipse-temurin-8` (gives Maven + JDK 8 in one image;
+     the old image installed maven via apt anyway).
+   - Replace the absolute java-7 binary in `CMD` with plain `java` (on PATH in the temurin
+     image): `CMD ["java", "-jar", "target/mainloop-jar-with-dependencies.jar"]`.
+4. No Java source changes expected: every docker-java API used in `DockerRetriever.java`
+   (`DockerClientConfig.createDefaultConfigBuilder`, `withUri`, `withDockerCertPath`,
+   `DockerCmdExecFactoryImpl` + timeout/connection setters, `DockerClientBuilder.getInstance`,
+   `infoCmd`, `listImagesCmd`, `listContainersCmd().withShowAll(true)`, and the
+   `Info`/`Image`/`Container` getters) still exists in 3.2.0. Fix only if compilation says
+   otherwise.
+
+### 4.2 Test cases
+
+Build/dependency checks:
+
+1. `mvn dependency:tree` shows exactly one `docker-java` (3.2.0), no `docker-java-*` 2.x
+   artifacts, and a single slf4j version: `slf4j-api` and `slf4j-log4j12` both at 1.7.36
+   (docker-java's transitive slf4j-api 1.7.25 must be overridden by the explicit pin).
+2. `mvn package` succeeds; `target/mainloop-jar-with-dependencies.jar` is produced.
+3. Fat-jar content check: `jar tf target/mainloop-jar-with-dependencies.jar | grep -i gson`
+   shows only gson 2.8.9 classes; no `gson-2.5` or duplicate gson packages; docker-java
+   transport classes (`com/github/dockerjava/transport/`) are present.
+
+Runtime checks:
+
+4. Phase-2 regression smoke (unchanged behavior): start `mock-backend/mock_backends.py`,
+   run `java -jar target/mainloop-jar-with-dependencies.jar`, confirm the documented log
+   sequence and `output/app0001/ql_0` growth. (docker-java is off this path, so this proves
+   no collateral damage from the pom changes.)
+5. `DockerRetriever` smoke: compile-only is sufficient for CI; optionally run
+   `java -cp target/mainloop-jar-with-dependencies.jar ch.uzh.glapp.DockerRetriever`
+   against a local Docker Desktop swarm (Phase 3.1 setup, certs under `%USERPROFILE%\.docker`)
+   and confirm `DOCKER INFO`, image list and container list print without exceptions.
+   Note: the hardcoded `https://146.185.138.218:3376` URI in the source is a dead 2016 host;
+   point it at the local swarm (or skip) for this test.
+6. slf4j binding check: run any class that logs (e.g. the Phase-2 smoke) and confirm no
+   `SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder"` / version-mismatch
+   warnings; log4j output still appears.
+
+Dockerfile checks:
+
+7. `docker build -t mape-modern .` completes (mvn resolve/verify/package inside the image).
+8. `docker run --rm mape-modern` starts, prints config, and enters the expected
+   "Connection could not be established. Retrying in 5 secs." loop (no backend in the
+   container) - same smoke as Phase 1 step 3, now on JDK 8. Stop with Ctrl-C.
+
+### 4.3 Execution results (2026-12-30, branch v2026)
+
+Environment: Windows 11, Temurin JDK 25.0.5 (local), scoop Maven 3.10.3, Docker Desktop
+server 29.10.2 (swarm inactive), Python 3.13.13.
+
+#### Changes made
+
+1. `pom.xml`:
+   - `com.github.docker-java:docker-java` 2.2.0 -> **3.2.0**.
+   - `org.slf4j:slf4j-api` **1.7.36** added (explicit pin); `slf4j-log4j12` 1.6.6 ->
+     **`org.slf4j:slf4j-reload4j:1.7.36`** (see deviation D1); `log4j:log4j:1.2.17`
+     **removed** (see deviation D2); `edu.brown.cs.burlap:burlap:3.0.0` now **excludes**
+     transitive `log4j:log4j:1.2.14` (see deviation D2).
+   - `maven-compiler-plugin` config: `<source>8</source><target>8</target>` **and**
+     `<release>8</release>` (see deviation D3).
+   - gson 2.8.9 unchanged.
+2. `lib/gson-2.5.jar` deleted (`git rm`); `lib/` directory removed (was its only content).
+   `.classpath` (untracked) had no reference to it.
+3. `Dockerfile`: `FROM java:7` + apt maven -> `FROM maven:3.8-eclipse-temurin-8`;
+   `CMD` -> `["java", "-jar", "target/mainloop-jar-with-dependencies.jar"]`.
+4. `.dockerignore` added (new, not in original plan): excludes `.git`, `target`, `output`,
+   `doc`, `mock-backend`, `cost`, `Example*.txt`, `clickCount.txt`, `*.md`, IDE files from
+   the build context (context shrinks from ~28 MB to <0.5 MB; Dockerfile only ADDs
+   `pom.xml`, `src`, `config.txt`, none of which are excluded).
+5. `src/main/java/ch/uzh/glapp/DockerRetriever.java`: minimal docker-java 3.x migration
+   (see deviation D4) - the only Java source change in Phase 4.
+
+#### Deviations from the plan (with rationale)
+
+- **D1 - `slf4j-log4j12:1.7.36` does not exist as a real binding.** Its POM on Maven
+  Central is a *relocation* POM: `slf4j-log4j12` 1.7.36 -> `slf4j-reload4j` 1.7.36 (which
+  pulls `ch.qos.reload4j:reload4j:1.2.19`). Declaring `slf4j-log4j12:1.7.36` therefore
+  silently resolves to `slf4j-reload4j` in the dependency tree. The pom declares
+  `slf4j-reload4j:1.7.36` explicitly instead. Test 1's expectation ("slf4j-log4j12 at
+  1.7.36") is unachievable as written; the equivalent achieved state is
+  `slf4j-api:1.7.36` + `slf4j-reload4j:1.7.36` (binding and API pinned to the same
+  version, no mismatch warning - verified in test 6).
+- **D2 - `log4j:log4j:1.2.17` removed instead of kept.** reload4j 1.2.19 is the
+  security-patched drop-in replacement for log4j 1.x with identical `org.apache.log4j`
+  package/API. Keeping log4j 1.2.17 (or burlap's transitive 1.2.14) alongside reload4j
+  would put **duplicate `org.apache.log4j` classes** in the fat jar. The only in-repo
+  log4j usage is `DockerRetriever`'s `org.apache.log4j.Logger` import (satisfied by
+  reload4j) and `log4j.properties` (unchanged, still honored by reload4j). Bonus: this
+  retires log4j 1.2.17's known CVEs (e.g. CVE-2019-17571, CVE-2021-4104,
+  CVE-2022-23302/23305/23307) from the build.
+- **D3 - compiler config needs `source`/`target` 8 *and* `release` 8.** Phase 1's
+  `<release>8</release>` alone works on JDK 9+ but is **ignored on JDK 8** (javac 8 has
+  no `--release` flag); the first `docker build` failed with "diamond operator is not
+  supported in -source 1.5" because the container's Maven fell back to the 1.5 default.
+  Setting all three makes the build work on both toolchains: JDK 25 local uses
+  `--release 8`; the JDK 8 container uses `-source 8 -target 8`. Verified: local `mvn
+  clean package` and in-image `mvn package` both succeed.
+- **D4 - `DockerRetriever.java` required 3.x API migration** (plan anticipated "fix only
+  if compilation says otherwise"; compilation and a runtime linkage check said so):
+  - `DockerClientConfig.createDefaultConfigBuilder()` ->
+    `DefaultDockerClientConfig.createDefaultConfigBuilder()` (static factory moved off
+    the interface in 3.x).
+  - `.withUri("https://146.185.138.218:3376")` ->
+    `.withDockerHost("tcp://146.185.138.218:3376")`. 3.2.0's
+    `DefaultDockerClientConfig.checkDockerHostScheme` accepts only `tcp`, `unix`, `npipe`
+    (verified by decompiling the 3.2.0 jar: hashCode switch cases 114657/3594632/105028380;
+    `https://` throws `DockerClientException: Unsupported protocol scheme`). TLS now comes
+    from `withDockerCertPath` + `tcp://` (the classic `DOCKER_HOST=tcp://...:2376` +
+    `DOCKER_CERT_PATH` combination). The hardcoded 2016 host/IP is left as-is (dead code;
+    see test 5 future work).
+  - `com.github.dockerjava.jaxrs.DockerCmdExecFactoryImpl` ->
+    `com.github.dockerjava.jaxrs.JerseyDockerCmdExecFactory` (class renamed/moved in 3.x;
+    provided by `docker-java-transport-jersey:3.2.0`, which the `docker-java` 3.2.0
+    artifact pulls in).
+  - `.withReadTimeout(1000)` / `.withConnectTimeout(1000)` **dropped**: the 3.2.0 jersey
+    factory exposes only `withConnectionRequestTimeout`, `withMaxTotalConnections`,
+    `withMaxPerRouteConnections` (the latter two kept, values unchanged). Behavioral
+    note: the 2.x socket read/connect timeouts are no longer configured; if needed they
+    must be set at a different layer in 3.x.
+  - `config.getUri()` -> `config.getDockerHost()` (returns `java.net.URI` in 3.x).
+  - `DockerClientBuilder.getInstance(config).withDockerCmdExecFactory(f).build()` sequence
+    unchanged (API still exists; `DockerCmdExecFactory` interface moved to
+    `com.github.dockerjava.api.command`).
+
+#### Test case results
+
+| # | Test | Result | Evidence |
+|---|------|--------|----------|
+| 1 | `mvn dependency:tree` | **PASS** | Exactly one docker-java version: `docker-java`, `-api`, `-core`, `-transport-jersey`, `-transport-netty` all at 3.2.0; no 2.x artifacts. `slf4j-api:1.7.36` + `slf4j-reload4j:1.7.36` -> `reload4j:1.2.19`; no `log4j:log4j` anywhere (burlap's 1.2.14 excluded). Note: `jcl-over-slf4j:1.7.25` remains as a docker-java transitive *bridge* (not an api/binding artifact); 1.7.x-line compatible with api 1.7.36 - accepted. |
+| 2 | `mvn package` | **PASS** | `target/mainloop-jar-with-dependencies.jar` produced, 27.7 MB (was 21.9 MB with docker-java 2.2.0; growth = 3.x jersey+netty transports, jackson 2.9.8, guava 19, bouncycastle 1.60, netty 4.1.31, jersey 2.30, httpclient 4.5.11). |
+| 3 | Fat-jar content check | **PASS** | `com/google/gson/**`: 204 entries, `META-INF/maven/com.google.code.gson/gson/pom.properties` -> `version=2.8.9`; no gson-2.5 or duplicate gson trees. `com/github/dockerjava/**`: 668 entries incl. `jaxrs/` (jersey transport) and `netty/` (25 entries). Note: 3.2.0 transport classes live under `com/github/dockerjava/{jaxrs,netty}/`, not `com/github/dockerjava/transport/` (that layout is 3.3+/zerodep). `org/apache/log4j/Logger.class` present exactly once (reload4j provider; `META-INF/maven/ch.qos.reload4j/reload4j/` confirms). `org/slf4j/**`: 45 entries incl. `org/slf4j/impl/StaticLoggerBinder.class`. |
+| 4 | Phase-2 regression smoke | **PASS** | Mocks + fat jar, 45 s run: 2x `Steps in episode: 1`, `output/app0001/ql_0.episode` written, healthiness values identical to the Phase-2 baseline (-0.7406, -0.7295, ...), `grep -ciE "SLF4J\|Exception\|ERROR"` = **0**. No collateral damage from the pom changes. |
+| 5 | DockerRetriever smoke | **PARTIAL - compile + offline runtime linkage PASS; live-daemon run = FUTURE WORK** | Compile: PASS (inside `mvn package`). Runtime linkage: PASS - a scratch harness ran the exact migrated sequence (`DefaultDockerClientConfig.createDefaultConfigBuilder().withDockerHost("tcp://127.0.0.1:3376")` + `JerseyDockerCmdExecFactory().withMaxTotalConnections(100).withMaxPerRouteConnections(10)` + `DockerClientBuilder.getInstance(config).withDockerCmdExecFactory(f).build()`) against the fat jar on JDK 25 -> `client built: com.github.dockerjava.core.DockerClientImpl`, no linkage errors (client construction is lazy; no network touched). Live run of `DockerRetriever.main()` NOT conducted - see prerequisites below. |
+| 6 | slf4j binding check | **PASS** | Scratch harness on the fat jar: log4j direct -> `LOG4J-DIRECT-OK` via ConsoleAppender; slf4j -> `SLF4J-VIA-BINDING-OK`, factory = `org.slf4j.impl.Reload4jLoggerFactory` (binding resolves correctly); zero `SLF4J: Failed to load class` / multiple-bindings warnings. Pre-existing quirk observed (NOT Phase-4-related): `log4j.properties`'s RollingFileAppender targets `C:\log4j-application.log` -> `FileNotFoundException: Access is denied` on Windows when log4j initializes (writing to the C:\ root needs admin). Harmless: stdout appender keeps working; the MainLoop path never initializes log4j (test 4 log clean). Future work: point the file appender at a relative/writable path or drop it. |
+| 7 | `docker build -t mape-modern .` | **PASS** | Base `maven:3.8-eclipse-temurin-8` pulls fine; `mvn dependency:resolve`, `mvn verify`, `mvn package` all succeed in-image on JDK 8 (first attempt failed on D3; fixed). Image built: `mape-modern:latest`. |
+| 8 | `docker run --rm mape-modern` | **PASS** | Container starts on JDK 8, reads `config.txt` (`sailsServerIP=127.0.0.1`), prints `Connection could not be established. Retrying in 5 secs.` + `ConnectException: Connection refused` (no backend in container) - the expected Phase-1-style smoke. Stopped and removed. |
+
+#### Test 5 future work - live DockerRetriever run
+
+Not conducted because every ingredient is 2016-era dead weight or requires host changes:
+
+1. The hardcoded `tcp://146.185.138.218:3376` is a dead 2016 host (and the cert path
+   `/home/riccardo/.docker/machine/certs` is another user's Linux path).
+2. Local Docker Desktop swarm is **inactive** (`docker info` -> Swarm: inactive); enabling
+   it changes host state (`docker swarm init`).
+3. docker-java 3.x on Windows would more naturally use the named pipe
+   (`npipe:////./pipe/docker_engine`) or a TLS swarm endpoint with certs in
+   `%USERPROFILE%\.docker`.
+
+Prerequisites to conduct the live test later:
+
+- Parameterize `DockerRetriever` (env vars or `config.txt`: docker host URI + cert path)
+  instead of hardcoded values - small source change, recommended first step.
+- Either (a) `docker swarm init` on Docker Desktop, label the node, and mount/copy TLS
+  certs (ca.pem/cert.pem/key.pem) to the configured path, or (b) point at the local daemon
+  via `npipe:////./pipe/docker_engine` (Windows) / `unix:///var/run/docker.sock` (Linux
+  container) - no TLS needed.
+- Run `java -cp target/mainloop-jar-with-dependencies.jar ch.uzh.glapp.DockerRetriever`
+  and confirm `DOCKER INFO`, image list and container list print without exceptions
+  (expect the benign `C:\log4j-application.log` access-denied notice from test 6 if
+  running on Windows).
+
+#### Residual notes
+
+- Fat jar grew 21.9 -> 27.7 MB (docker-java 3.2.0 bundles jersey + netty transports).
+  If size matters later, exclude `docker-java-transport-netty` (only jersey is used by
+  `DockerRetriever`) - not done in Phase 4 to keep the dependency set as-published.
+- `burlap:3.0.0` also drags in `junit:4.11`, `jfreechart`, `colt` etc. at compile scope
+  (pre-existing; untouched).
+- The `docker-java-transport-jersey` 3.2.0 factory no longer supports the 2.x
+  read/connect timeout setters (see D4); timeout behavior of the (dead-code)
+  DockerRetriever path differs slightly from 2.2.0.

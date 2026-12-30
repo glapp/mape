@@ -4,9 +4,10 @@ import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.Image;
 import com.github.dockerjava.api.model.Info;
+import com.github.dockerjava.core.DefaultDockerClientConfig;
 import com.github.dockerjava.core.DockerClientBuilder;
 import com.github.dockerjava.core.DockerClientConfig;
-import com.github.dockerjava.jaxrs.DockerCmdExecFactoryImpl;
+import com.github.dockerjava.jaxrs.JerseyDockerCmdExecFactory;
 
 import org.apache.log4j.Logger;
 
@@ -20,14 +21,12 @@ public class DockerRetriever {
 
     public static void main (String[] args) {
 
-        DockerClientConfig config = DockerClientConfig.createDefaultConfigBuilder()
-                .withUri("https://146.185.138.218:3376") // 3376 = Swarm
+        DockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder()
+                .withDockerHost("tcp://146.185.138.218:3376") // 3376 = Swarm; 3.x uses tcp:// + cert path for TLS (2.x accepted https://)
                 .withDockerCertPath("/home/riccardo/.docker/machine/certs")
                 .build();
 
-        DockerCmdExecFactoryImpl dockerCmdExecFactory = new DockerCmdExecFactoryImpl()
-                .withReadTimeout(1000)
-                .withConnectTimeout(1000)
+        JerseyDockerCmdExecFactory dockerCmdExecFactory = new JerseyDockerCmdExecFactory()
                 .withMaxTotalConnections(100)
                 .withMaxPerRouteConnections(10);
 
@@ -38,7 +37,7 @@ public class DockerRetriever {
         // Docker info:
         Info info = dockerClient.infoCmd().exec();
         System.out.println("DOCKER INFO: " + info);
-        System.out.println("Node URI: " + config.getUri());
+        System.out.println("Node URI: " + config.getDockerHost());
         System.out.println("Info name: "+info.getName());
         System.out.println("Info kernelVersion: " + info.getKernelVersion());
         System.out.println();
