@@ -1,0 +1,14 @@
+.git
+target
+output
+doc
+mock-backend
+cost
+Example*.txt
+clickCount.txt
+*.md
+.classpath
+.project
+.settings
+.idea
+*.iml

@@ -1,6 +1,4 @@
-FROM java:7
-
-RUN apt-get update -qq && apt-get install -y maven && apt-get clean
+FROM maven:3.8-eclipse-temurin-8
 
 WORKDIR /code
 
@@ -14,4 +12,4 @@ RUN ["mvn", "package"]
 
 ADD config.txt /code
 
-CMD ["/usr/lib/jvm/java-7-openjdk-amd64/bin/java", "-jar", "target/mainloop-jar-with-dependencies.jar"]
+CMD ["java", "-jar", "target/mainloop-jar-with-dependencies.jar"]
