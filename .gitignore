@@ -87,4 +87,5 @@ output/
 mock-backend/
 config.txt
 classes/
-/clickCount.txt
+clickCount.txt
+doc/plan/
